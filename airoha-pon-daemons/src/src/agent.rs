@@ -206,7 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn selects_omci_for_xgpon_and_driver_default() {
+    fn selects_omci_for_gpon_xgpon_and_driver_default() {
+        assert!(matches!(protocol_for_mode("gpon"), Protocol::Omci));
         assert!(matches!(protocol_for_mode("xgpon"), Protocol::Omci));
         assert!(matches!(protocol_for_mode(""), Protocol::Omci));
     }
