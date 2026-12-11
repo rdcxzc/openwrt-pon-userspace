@@ -6,12 +6,13 @@ USE_PROCD=1
 
 apply_line() {
 	local section="$1"
-	local device mode serial registration
+	local device mode serial registration ploam_password
 
 	config_get device "$section" device
 	config_get mode "$section" mode
 	config_get serial "$section" serial_number
 	config_get registration "$section" registration_id
+	config_get ploam_password "$section" ploam_password
 
 	[ -n "$device" ] || {
 		echo "xpon section '$section' has no device" >&2
@@ -25,7 +26,19 @@ apply_line() {
 	fi
 	/usr/sbin/ponctl --device "$device" identity set \
 		--serial "$serial" \
-		--registration-id "$registration"
+		--registration-id "$registration" || return 1
+
+	if [ -n "$ploam_password" ]; then
+		case "$ploam_password" in
+		none|default)
+			printf 'none\n' > "/sys/class/net/$device/xpon/ploam_password" || return 1
+			;;
+		*)
+			# The kernel accepts up to ten raw ASCII bytes or 20 hex digits.
+			printf '%.10s\n' "$ploam_password" > "/sys/class/net/$device/xpon/ploam_password" || return 1
+			;;
+		esac
+	fi
 }
 
 apply_all_lines() {

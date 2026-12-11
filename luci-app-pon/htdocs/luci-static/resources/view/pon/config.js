@@ -160,7 +160,14 @@ return view.extend({
 		o.depends('mode', 'xgpon');
 		o.depends('mode', 'xgspon');
 		o.validate = asciiLength(1, 36);
-		o.description = _('Optional; sent as all zeros when empty. GPON sends the first ten bytes as the PLOAM password.');
+		o.description = _('Optional; sent as all zeros when empty.');
+
+		o = s.option(form.Value, 'ploam_password', _('GPON PLOAM password'));
+		o.password = true;
+		o.rmempty = true;
+		o.depends('mode', 'gpon');
+		o.validate = asciiLength(1, 10);
+		o.description = _('Optional; up to ten ASCII bytes. Sent three times when the OLT requests the password.');
 
 		s = m.section(form.TypedSection, 'omci', _('OMCI settings'));
 		s.anonymous = false;

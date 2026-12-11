@@ -16,6 +16,7 @@ config xpon 'line0'
 	option mode 'xgpon'
 	option serial_number 'ABCD12345678'
 	option registration_id ''
+	option ploam_password ''
 
 config omci 'line0_omci'
 	option line 'line0'
@@ -49,7 +50,7 @@ config oam 'line0_oam'
 	option ge_ports '1'
 ```
 
-`mode` accepts `gpon`, `xgpon`, `xgspon`, `epon-1g`, `epon-10g-1g` and `epon-10g-10g`. An empty value keeps the current driver mode. `omcc_version` accepts `0xb0` and `0x86`.
+`mode` accepts `gpon`, `xgpon`, `xgspon`, `epon-1g`, `epon-10g-1g` and `epon-10g-10g`. An empty value keeps the current driver mode. `ploam_password` is the optional GPON PLOAM password (up to ten ASCII bytes); it is sent three times when the OLT requests it. `omcc_version` accepts `0xb0` and `0x86`.
 
 `mode` 支持 `gpon`、`xgpon`、`xgspon`、`epon-1g`、`epon-10g-1g` 和 `epon-10g-10g`。空值使用驱动当前模式。`omcc_version` 支持 `0xb0` 和 `0x86`。
 
