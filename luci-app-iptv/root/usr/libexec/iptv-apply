@@ -35,10 +35,46 @@ validate_vlan() {
 	[ "$vid" -ge 1 ] && [ "$vid" -le 4094 ]
 }
 
+parse_lan_entry() {
+	local entry="$1" base vlan
+
+	case "$entry" in
+		*:*)
+			base="${entry%%:*}"
+			vlan="${entry#*:}"
+			case "$vlan" in
+				*:*) return 1 ;;
+			esac
+			;;
+		*)
+			base="$entry"
+			vlan=''
+			;;
+	esac
+
+	case "$base" in
+		*:*) return 1 ;;
+	esac
+
+	validate_ifname "$base" || return 1
+
+	if [ -n "$vlan" ]; then
+		validate_vlan "$vlan" || return 1
+		P_IFACE="$base.$vlan"
+		validate_ifname "$P_IFACE" || return 1
+	else
+		P_IFACE="$base"
+	fi
+
+	P_BASE="$base"
+	P_VLAN="$vlan"
+	return 0
+}
+
 load_iptv_config() {
 	config_load iptv
 	config_get_bool ENABLED config enabled 0
-	config_get LAN_PORT config lan_port
+	config_get LAN_PORTS config lan_ports
 	config_get UPLINK config uplink pon0
 	config_get SERVICE_VLAN config service_vlan
 	config_get MULTICAST_VLAN config multicast_vlan
@@ -53,62 +89,56 @@ find_br_lan() {
 	[ "$name" = "br-lan" ] && BR_LAN_SECTION="$section"
 }
 
-find_old_iptv_port() {
-	local port
-	local ports
-
-	config_get ports luci_iptv_bridge ports
-	for port in $ports; do
-		case "$port" in
-			ct-iptv-svc|ct-iptv-mc|ct-iptv-igmp) ;;
-			*) OLD_LAN_PORT="$port" ;;
-		esac
-	done
-}
-
 detach_from_device() {
-	local section="$1"
-	local ports port
+	local section="$1" port="$2"
+	local ports p
 
 	config_get ports "$section" ports
-	for port in $ports; do
-		[ "$port" = "$LAN_PORT" ] && uci -q del_list "network.$section.ports=$port"
+	for p in $ports; do
+		[ "$p" = "$port" ] && uci -q del_list "network.$section.ports=$p"
 	done
+	return 0
 }
 
 detach_from_interface() {
-	local section="$1"
+	local section="$1" port="$2"
 	local device ifnames ifname
 
-	[ "$section" = "luci_iptv" ] && return
+	case "$section" in
+		luci_iptv*) return 0 ;;
+	esac
 
 	config_get device "$section" device
 	config_get ifnames "$section" ifname
-	[ "$device" = "$LAN_PORT" ] && uci -q delete "network.$section.device"
+	[ "$device" = "$port" ] && uci -q delete "network.$section.device"
 
 	for ifname in $ifnames; do
-		[ "$ifname" = "$LAN_PORT" ] || continue
+		[ "$ifname" = "$port" ] || continue
 		uci -q del_list "network.$section.ifname=$ifname" || uci -q delete "network.$section.ifname"
 	done
+	return 0
 }
 
 detach_from_bridge_vlan() {
-	local section="$1"
+	local section="$1" port="$2"
 	local ports token base
 
 	config_get ports "$section" ports
 	for token in $ports; do
 		base="${token%%:*}"
-		[ "$base" = "$LAN_PORT" ] && uci -q del_list "network.$section.ports=$token"
+		[ "$base" = "$port" ] && uci -q del_list "network.$section.ports=$token"
 	done
+	return 0
 }
 
 validate_config() {
+	local entry base iface seen_bases='' seen_ifaces=''
+
+	LAN_IFACES=''
 	[ "$ENABLED" -eq 1 ] || return 0
 
-	validate_ifname "$LAN_PORT" || fail "Invalid LAN port name"
+	[ -n "$LAN_PORTS" ] || fail "Select at least one IPTV LAN port"
 	validate_ifname "$UPLINK" || fail "Invalid uplink device name"
-	[ "$LAN_PORT" != "$UPLINK" ] || fail "The LAN port and uplink must be different devices"
 	validate_vlan "$SERVICE_VLAN" || fail "Service VLAN must be between 1 and 4094"
 
 	if [ -n "$MULTICAST_VLAN" ]; then
@@ -117,15 +147,32 @@ validate_config() {
 	fi
 	[ -z "$IGMP_VLAN" ] || validate_vlan "$IGMP_VLAN" || fail "IGMP upstream VLAN must be between 1 and 4094"
 
-	[ -e "/sys/class/net/$LAN_PORT" ] || fail "LAN port $LAN_PORT was not found"
 	[ -e "/sys/class/net/$UPLINK" ] || fail "Uplink device $UPLINK was not found"
+
+	for entry in $LAN_PORTS; do
+		parse_lan_entry "$entry" || fail "Invalid IPTV LAN port entry: $entry"
+		base="$P_BASE"
+		iface="$P_IFACE"
+
+		[ "$base" != "$UPLINK" ] || fail "The LAN port and uplink must be different devices"
+		case " $seen_bases " in
+			*" $base "*) fail "LAN port $base is listed more than once" ;;
+		esac
+		seen_bases="$seen_bases $base"
+		case " $seen_ifaces " in
+			*" $iface "*) fail "IPTV LAN interface $iface is listed more than once" ;;
+		esac
+		seen_ifaces="$seen_ifaces $iface"
+		[ -e "/sys/class/net/$base" ] || fail "LAN port $base was not found"
+	done
+
+	LAN_IFACES="${seen_ifaces# }"
 }
 
 resolve_igmp_port() {
 	IGMP_PORT='ct-iptv-svc'
-	[ -n "$MULTICAST_VLAN" ] && IGMP_PORT='ct-iptv-mc'
-
 	[ -n "$IGMP_VLAN" ] || return
+
 	if [ "$IGMP_VLAN" = "$SERVICE_VLAN" ]; then
 		IGMP_PORT='ct-iptv-svc'
 	elif [ -n "$MULTICAST_VLAN" ] && [ "$IGMP_VLAN" = "$MULTICAST_VLAN" ]; then
@@ -135,8 +182,30 @@ resolve_igmp_port() {
 	fi
 }
 
+nft_lan_selector() {
+	local iface count=0 out='' first=1
+
+	for iface in $LAN_IFACES; do
+		count=$((count + 1))
+		if [ "$first" -eq 1 ]; then
+			out="\"$iface\""
+			first=0
+		else
+			out="$out, \"$iface\""
+		fi
+	done
+
+	[ "$count" -gt 0 ] || return 1
+
+	if [ "$count" -eq 1 ]; then
+		printf '%s' "$out"
+	else
+		printf '{ %s }' "$out"
+	fi
+}
+
 write_nft_rules() {
-	local tmp
+	local tmp lan_match
 
 	tmp="$(mktemp /etc/iptv.nft.XXXXXX)" || fail "Cannot create nftables staging file"
 
@@ -145,6 +214,7 @@ write_nft_rules() {
 # IPTV bridge inactive.
 EOF
 	else
+		lan_match="$(nft_lan_selector)" || fail "No IPTV LAN ports configured"
 		cat >"$tmp" <<EOF
 # Flush the table so repeated firewall reloads use the current rules.
 table bridge iptv
@@ -153,13 +223,13 @@ flush table bridge iptv
 table bridge iptv {
 	chain iptv_forward {
 		# The service VLAN carries two-way STB signaling and unicast traffic.
-		iifname "$LAN_PORT" oifname "ct-iptv-svc" counter accept
-		iifname "ct-iptv-svc" oifname "$LAN_PORT" counter accept
+		iifname $lan_match oifname "ct-iptv-svc" counter accept
+		iifname "ct-iptv-svc" oifname $lan_match counter accept
 EOF
 		if [ -n "$MULTICAST_VLAN" ]; then
 			cat >>"$tmp" <<EOF
 		# The multicast VLAN carries downstream IPv4 multicast to the STB.
-		iifname "ct-iptv-mc" oifname "$LAN_PORT" \
+		iifname "ct-iptv-mc" oifname $lan_match \
 			ether type ip ip daddr 224.0.0.0/4 counter accept
 		iifname "ct-iptv-svc" oifname "ct-iptv-mc" \
 			counter drop comment "block-service-to-multicast"
@@ -170,9 +240,11 @@ EOF
 		if [ "$IGMP_PORT" != 'ct-iptv-svc' ]; then
 			cat >>"$tmp" <<EOF
 		# IGMP Join/Leave follows the OLT-selected upstream VLAN and its GEM.
-		iifname "$LAN_PORT" oifname "$IGMP_PORT" \
+		iifname $lan_match oifname "$IGMP_PORT" \
 			ether type ip ip protocol igmp counter accept comment "allow-stb-igmp"
-		iifname "$LAN_PORT" oifname "$IGMP_PORT" \
+		iifname "$IGMP_PORT" oifname $lan_match \
+			ether type ip ip protocol igmp counter accept comment "allow-upstream-igmp"
+		iifname $lan_match oifname "$IGMP_PORT" \
 			counter drop comment "block-stb-data-to-igmp-vlan"
 EOF
 		fi
@@ -200,37 +272,105 @@ EOF
 	mv -f "$tmp" "$NFT_FILE"
 }
 
-restore_old_lan_port() {
-	[ -n "$OLD_LAN_PORT" ] || return
-	[ -n "$BR_LAN_SECTION" ] || return
+OLD_BRIDGE_PORTS=''
 
-	uci -q del_list "network.$BR_LAN_SECTION.ports=$OLD_LAN_PORT"
-	uci -q add_list "network.$BR_LAN_SECTION.ports=$OLD_LAN_PORT"
+collect_old_bridge_port() {
+	local section="$1" name ports
+
+	[ "$section" = "luci_iptv_bridge" ] || return 0
+	config_get name "$section" name
+	[ "$name" = "br-iptv" ] || return 0
+	config_get ports "$section" ports
+	OLD_BRIDGE_PORTS="$OLD_BRIDGE_PORTS $ports"
+	return 0
+}
+
+add_port_to_br_lan() {
+	local port="$1"
+
+	[ -n "$BR_LAN_SECTION" ] || return 0
+	[ -n "$port" ] || return 0
+	[ -e "/sys/class/net/$port" ] || return 0
+	uci -q del_list "network.$BR_LAN_SECTION.ports=$port"
+	uci -q add_list "network.$BR_LAN_SECTION.ports=$port"
+}
+
+restore_old_lan_ports() {
+	local port
+
+	for port in $OLD_BRIDGE_PORTS; do
+		case "$port" in
+			ct-iptv-*|*.*) continue ;;
+		esac
+		case " $LAN_IFACES " in
+			*" $port "*) continue ;;
+		esac
+		add_port_to_br_lan "$port"
+	done
 }
 
 remove_selected_port_from_br_lan() {
-	[ -n "$BR_LAN_SECTION" ] || return
-	uci -q del_list "network.$BR_LAN_SECTION.ports=$LAN_PORT"
+	local port="$1"
+
+	[ -n "$BR_LAN_SECTION" ] || return 0
+	uci -q del_list "network.$BR_LAN_SECTION.ports=$port"
+}
+
+remove_managed_device() {
+	local section="$1"
+
+	case "$section" in
+		luci_iptv*) uci -q delete "network.$section" ;;
+	esac
+	return 0
+}
+
+remove_managed_interface() {
+	local section="$1"
+
+	case "$section" in
+		luci_iptv*) uci -q delete "network.$section" ;;
+	esac
+	return 0
 }
 
 remove_managed_network() {
-	uci -q delete network.luci_iptv
-	uci -q delete network.luci_iptv_bridge
-	uci -q delete network.luci_iptv_service_vlan
-	uci -q delete network.luci_iptv_multicast_vlan
-	uci -q delete network.luci_iptv_igmp_vlan
+	config_foreach remove_managed_device device
+	config_foreach remove_managed_interface interface
 }
 
 write_network_config() {
-	restore_old_lan_port
+	local entry base vlan iface section
+
+	OLD_BRIDGE_PORTS=''
+	config_foreach collect_old_bridge_port device
+
+	restore_old_lan_ports
 	remove_managed_network
 
 	if [ "$ENABLED" -eq 1 ]; then
-		# A dedicated STB port needs exclusive netifd ownership.
-		config_foreach detach_from_device device
-		config_foreach detach_from_interface interface
-		config_foreach detach_from_bridge_vlan bridge-vlan
-		remove_selected_port_from_br_lan
+		for entry in $LAN_PORTS; do
+			parse_lan_entry "$entry" || fail "Invalid IPTV LAN port entry: $entry"
+			base="$P_BASE"
+			vlan="$P_VLAN"
+			iface="$P_IFACE"
+
+			if [ -n "$vlan" ]; then
+				# A tagged LAN port keeps its parent in br-lan and owns only the VLAN subinterface.
+				section="luci_iptv_lan_$(printf '%s_%s' "$base" "$vlan" | tr -c 'A-Za-z0-9_' '_')"
+				uci set "network.$section=device"
+				uci set "network.$section.type=8021q"
+				uci set "network.$section.ifname=$base"
+				uci set "network.$section.vid=$vlan"
+				uci set "network.$section.name=$iface"
+			else
+				# A plain LAN port needs exclusive netifd ownership.
+				config_foreach detach_from_device device "$base"
+				config_foreach detach_from_interface interface "$base"
+				config_foreach detach_from_bridge_vlan bridge-vlan "$base"
+				remove_selected_port_from_br_lan "$base"
+			fi
+		done
 
 		uci set network.luci_iptv_service_vlan='device'
 		uci set network.luci_iptv_service_vlan.type='8021q'
@@ -244,6 +384,8 @@ write_network_config() {
 			uci set network.luci_iptv_multicast_vlan.ifname="$UPLINK"
 			uci set network.luci_iptv_multicast_vlan.vid="$MULTICAST_VLAN"
 			uci set network.luci_iptv_multicast_vlan.name='ct-iptv-mc'
+			# The multicast VLAN is downstream-only; avoid MAC learning from it.
+			uci set network.luci_iptv_multicast_vlan.learning='0'
 		fi
 
 		if [ "$IGMP_PORT" = 'ct-iptv-igmp' ]; then
@@ -260,7 +402,10 @@ write_network_config() {
 		uci set network.luci_iptv_bridge.stp='0'
 		# The service filter controls multicast forwarding for this bridge.
 		uci set network.luci_iptv_bridge.igmp_snooping='0'
-		uci add_list network.luci_iptv_bridge.ports="$LAN_PORT"
+		for entry in $LAN_PORTS; do
+			parse_lan_entry "$entry" || fail "Invalid IPTV LAN port entry: $entry"
+			uci add_list network.luci_iptv_bridge.ports="$P_IFACE"
+		done
 		uci add_list network.luci_iptv_bridge.ports='ct-iptv-svc'
 		[ -n "$MULTICAST_VLAN" ] && uci add_list network.luci_iptv_bridge.ports='ct-iptv-mc'
 		[ "$IGMP_PORT" = 'ct-iptv-igmp' ] && uci add_list network.luci_iptv_bridge.ports='ct-iptv-igmp'
@@ -304,9 +449,7 @@ reload_runtime() {
 load_iptv_config
 config_load network
 BR_LAN_SECTION=""
-OLD_LAN_PORT=""
 config_foreach find_br_lan device
-find_old_iptv_port
 
 validate_config
 resolve_igmp_port

@@ -10,19 +10,28 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "Bind one LAN port to the operator IPTV VLAN. Applying the configuration removes the selected port from br-lan."
-msgstr "将一个 LAN 口绑定到运营商 IPTV VLAN。应用配置时会把所选端口移出 br-lan。"
+msgid "Bind LAN ports to the operator IPTV VLAN. Plain port entries such as lan4 are removed from br-lan; tagged entries such as lan2:45 keep the parent port in br-lan and attach only the VLAN subinterface."
+msgstr "将 LAN 口绑定到运营商 IPTV VLAN。普通端口（如 lan4）会从 br-lan 移出；带 VLAN 的端口（如 lan2:45）保留父端口在 br-lan，只把 VLAN 子接口加入 IPTV 网桥。"
 
 msgid "Carries DHCP, authentication, video on demand and, when no separate multicast VLAN is set, multicast traffic."
 msgstr "承载 DHCP、鉴权和点播；未设置独立组播 VLAN 时也承载组播流量。"
 
+msgid "Each entry is dedicated to the set-top box. Use port:VLAN for a tagged subinterface while keeping the parent port on br-lan."
+msgstr "每个条目专用于机顶盒。使用 port:VLAN 可创建带 VLAN 标签的子接口，同时保留父端口在 br-lan 中。"
+
 msgid "Enable"
 msgstr "启用"
+
+msgid "Enter a LAN port name such as lan4, or a tagged VLAN entry such as lan2:45."
+msgstr "请输入 LAN 口名称（如 lan4），或带 VLAN 的条目（如 lan2:45）。"
 
 msgid "Grant access to IPTV bridge configuration"
 msgstr "允许访问 IPTV 网桥配置"
 
-msgid "IPTV LAN port"
+msgid "IGMP upstream VLAN"
+msgstr "IGMP 上行 VLAN"
+
+msgid "IPTV LAN ports"
 msgstr "IPTV LAN 口"
 
 msgid "Leave the multicast VLAN empty when both services use the same VLAN."
@@ -34,14 +43,23 @@ msgstr "组播 VLAN"
 msgid "Network device carrying the operator VLANs, normally pon0."
 msgstr "承载运营商 VLAN 的网络设备，通常为 pon0。"
 
-msgid "Optional. In separate multicast VLAN mode, IPv4 multicast flows downstream and IGMP is allowed upstream."
-msgstr "可选。使用独立组播 VLAN 时，IPv4 组播向机顶盒下行，并允许 IGMP 上行。"
+msgid "Optional. In separate multicast VLAN mode, only IPv4 multicast flows downstream from the multicast VLAN."
+msgstr "可选。使用独立组播 VLAN 时，仅 IPv4 组播从组播 VLAN 下行到机顶盒。"
+
+msgid "Optional. Leave empty to use the service VLAN; set it to the multicast VLAN to carry IGMP there, or to another VLAN ID for a dedicated IGMP VLAN."
+msgstr "可选。留空时使用业务 VLAN；设为组播 VLAN 时 IGMP 走组播 VLAN；设为其他 VLAN ID 时创建独立 IGMP VLAN。"
+
+msgid "Same as service VLAN"
+msgstr "与业务 VLAN 相同"
 
 msgid "Service VLAN"
 msgstr "业务 VLAN"
 
-msgid "The selected port is dedicated to the set-top box."
-msgstr "所选端口将专用于机顶盒。"
+msgid "The LAN port and uplink must be different devices."
+msgstr "LAN 口和上联设备不能相同。"
+
+msgid "The VLAN subinterface name must contain at most 15 characters."
+msgstr "VLAN 子接口名称不能超过 15 个字符。"
 
 msgid "Uplink device"
 msgstr "上联设备"
@@ -49,11 +67,5 @@ msgstr "上联设备"
 msgid "Use a Linux network device name containing at most 15 characters."
 msgstr "请输入不超过 15 个字符的 Linux 网络设备名称。"
 
-msgid "IGMP upstream VLAN"
-msgstr "IGMP 上行 VLAN"
-
-msgid "Optional. Leave empty to use the multicast VLAN, or the service VLAN when no separate multicast VLAN is configured."
-msgstr "可选。留空时使用组播 VLAN；未设置独立组播 VLAN 时使用业务 VLAN。"
-
-msgid "Same as multicast traffic"
-msgstr "与组播流量相同"
+msgid "VLAN ID must be between 1 and 4094."
+msgstr "VLAN ID 必须在 1 到 4094 之间。"

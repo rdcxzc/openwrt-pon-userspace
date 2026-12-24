@@ -2,7 +2,6 @@
 
 'use strict';
 'require form';
-'require network';
 'require uci';
 'require view';
 
@@ -13,16 +12,44 @@ function validateIfname(sectionId, value) {
 	return true;
 }
 
+function validateLanPort(sectionId, value) {
+	var parts, base, vlan, uplink;
+
+	parts = String(value || '').split(':');
+	if (!value || parts.length > 2)
+		return _('Enter a LAN port name such as lan4, or a tagged VLAN entry such as lan2:45.');
+
+	base = parts[0];
+	vlan = parts.length > 1 ? parts[1] : null;
+
+	if (!/^[A-Za-z0-9_.-]{1,15}$/.test(base))
+		return _('Use a Linux network device name containing at most 15 characters.');
+
+	if (vlan !== null) {
+		if (!/^[0-9]+$/.test(vlan) || +vlan < 1 || +vlan > 4094)
+			return _('VLAN ID must be between 1 and 4094.');
+
+		if ((base + '.' + vlan).length > 15)
+			return _('The VLAN subinterface name must contain at most 15 characters.');
+	}
+
+	uplink = this.section.formvalue(sectionId, 'uplink');
+	if (uplink && base === uplink)
+		return _('The LAN port and uplink must be different devices.');
+
+	return true;
+}
+
 return view.extend({
 	load: function() {
-		return network.getDevices();
+		return Promise.resolve();
 	},
 
-	render: function(devices) {
-		var m, s, o, currentPort, lanPorts;
+	render: function() {
+		var m, s, o;
 
 		m = new form.Map('iptv', _('IPTV'),
-			_('Bind one LAN port to the operator IPTV VLAN. Applying the configuration removes the selected port from br-lan.'));
+			_('Bind LAN ports to the operator IPTV VLAN. Plain port entries such as lan4 are removed from br-lan; tagged entries such as lan2:45 keep the parent port in br-lan and attach only the VLAN subinterface.'));
 
 		s = m.section(form.NamedSection, 'config', 'iptv');
 		s.anonymous = true;
@@ -32,21 +59,11 @@ return view.extend({
 		o.default = '0';
 		o.rmempty = false;
 
-		currentPort = uci.get('iptv', 'config', 'lan_port');
-		lanPorts = devices.map(function(device) {
-			return device.getName();
-		}).filter(function(name) {
-			return /^lan[0-9]+$/.test(name);
-		}).sort();
-
-		o = s.option(form.ListValue, 'lan_port', _('IPTV LAN port'),
-			_('The selected port is dedicated to the set-top box.'));
+		o = s.option(form.DynamicList, 'lan_ports', _('IPTV LAN ports'),
+			_('Each entry is dedicated to the set-top box. Use port:VLAN for a tagged subinterface while keeping the parent port on br-lan.'));
 		o.rmempty = false;
-		lanPorts.forEach(function(name) {
-			o.value(name);
-		});
-		if (currentPort && lanPorts.indexOf(currentPort) < 0)
-			o.value(currentPort);
+		o.placeholder = 'lan4 / lan2:45';
+		o.validate = validateLanPort;
 		o.depends('enabled', '1');
 
 		o = s.option(form.Value, 'uplink', _('Uplink device'),
@@ -64,7 +81,7 @@ return view.extend({
 		o.depends('enabled', '1');
 
 		o = s.option(form.Value, 'multicast_vlan', _('Multicast VLAN'),
-			_('Optional. In separate multicast VLAN mode, IPv4 multicast flows downstream and IGMP is allowed upstream.'));
+			_('Optional. In separate multicast VLAN mode, only IPv4 multicast flows downstream from the multicast VLAN.'));
 		o.placeholder = '40';
 		o.datatype = 'range(1,4094)';
 		o.rmempty = true;
@@ -79,8 +96,8 @@ return view.extend({
 		};
 
 		o = s.option(form.Value, 'igmp_vlan', _('IGMP upstream VLAN'),
-			_('Optional. Leave empty to use the multicast VLAN, or the service VLAN when no separate multicast VLAN is configured.'));
-		o.placeholder = _('Same as multicast traffic');
+			_('Optional. Leave empty to use the service VLAN; set it to the multicast VLAN to carry IGMP there, or to another VLAN ID for a dedicated IGMP VLAN.'));
+		o.placeholder = _('Same as service VLAN');
 		o.datatype = 'range(1,4094)';
 		o.rmempty = true;
 		o.depends('enabled', '1');
