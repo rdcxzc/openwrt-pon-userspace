@@ -268,40 +268,35 @@ function loadStatus() {
 			}).map(function(section) {
 				return loadProtocolStatus(section,
 					_('Unable to read OAM status'), _('Invalid OAM status response'));
-		}))
+			}))
 	]).then(function(results) {
 		return { lines: results[0], omci: results[1], oam: results[2] };
 	});
 }
 
-function row(label, value) {
+function entry(label, value) {
+	return [ label, value == null || value === '' ? _('Unknown') : String(value) ];
+}
+
+function tableRow(rowEntry) {
 	return E('tr', { 'class': 'tr' }, [
-		E('td', { 'class': 'td left', 'style': 'width: 42%' }, label),
-		E('td', { 'class': 'td left' }, value == null || value === '' ? _('Unknown') : String(value))
+		E('td', { 'class': 'td left', 'width': '33%' }, rowEntry[0]),
+		E('td', { 'class': 'td left' }, rowEntry[1])
 	]);
 }
 
-function statusTable(title, rows) {
+function statusTable(title, entries) {
 	return E('div', { 'class': 'cbi-section' }, [
-		E('h3', {}, title), E('table', { 'class': 'table' }, rows)
+		E('h3', {}, title),
+		E('table', { 'class': 'table' }, entries.map(tableRow))
 	]);
 }
 
-function detailsTable(title, rows, instance) {
-	return E('details', {
-		'class': 'cbi-section',
-		'data-pon-details': instance
-	}, [
-		E('summary', {}, E('strong', {}, title)),
-		E('table', { 'class': 'table' }, rows)
-	]);
-}
-
-function modeRows(mode) {
+function modeEntries(mode) {
 	return [
-		row(_('Current line mode'), modeLabel(mode.active)),
-		row(_('Configured line mode'), modeLabel(mode.configured)),
-		row(_('Configuration state'), !mode.active ? _('Line stopped') :
+		entry(_('Current line mode'), modeLabel(mode.active)),
+		entry(_('Configured line mode'), modeLabel(mode.configured)),
+		entry(_('Configuration state'), !mode.active ? _('Line stopped') :
 			(mode.pending ? _('Takes effect after interface restart') : _('Applied')))
 	];
 }
@@ -314,82 +309,85 @@ function renderLine(item) {
 	var datapath = item.datapath || {};
 	var mode = getLineModes(item);
 	var title = _('PON line: %s (%s)').format(item.section['.name'], item.section.device || '-');
-	var main = modeRows(mode);
+	var main = modeEntries(mode);
 	var details;
 
 	if (item.error)
-		return { mode: mode.shown, nodes: [ statusTable(title, [ row(_('Error'), item.error) ]) ] };
+		return { mode: mode.shown,
+			sections: [ statusTable(title, [ entry(_('Error'), item.error) ]) ] };
+
 	main.push(
-		row(_('Line state'), displayLifecycle(line.lifecycle)),
-		row(_('Optical signal detected'), displayBoolean(line.optical_signal)),
-		row(_('Receive optical power'), displayFrontendMetric(
+		entry(_('Line state'), displayLifecycle(line.lifecycle)),
+		entry(_('Optical signal detected'), displayBoolean(line.optical_signal)),
+		entry(_('Receive optical power'), displayFrontendMetric(
 			frontend, 'rx_power_dbm', 'dBm')),
-		row(_('Transmit optical power'), displayFrontendMetric(
+		entry(_('Transmit optical power'), displayFrontendMetric(
 			frontend, 'tx_power_dbm', 'dBm')),
-		row(_('Optical frontend temperature'), displayFrontendMetric(
+		entry(_('Optical frontend temperature'), displayFrontendMetric(
 			frontend, 'temperature_celsius', '°C'))
 	);
 	if (isEponMode(mode.shown)) {
 		main.push(
-			row(_('PCS synchronized'), displayBoolean(line.pcs_sync)),
-			row(_('MPCP state'), displayMpcpState(registration.mpcp_state)),
-			row(_('LLID0'), registration.llid_valid === true ? registration.llid : _('Not assigned')),
-			row(_('LLID0 data path configured'), displayBoolean(datapath.data_path_configured)),
-			row(_('Upstream burst transmitter ready'), displayBoolean(registration.upstream_tx_armed))
+			entry(_('PCS synchronized'), displayBoolean(line.pcs_sync)),
+			entry(_('MPCP state'), displayMpcpState(registration.mpcp_state)),
+			entry(_('LLID0'), registration.llid_valid === true ? registration.llid : _('Not assigned')),
+			entry(_('LLID0 data path configured'), displayBoolean(datapath.data_path_configured)),
+			entry(_('Upstream burst transmitter ready'), displayBoolean(registration.upstream_tx_armed))
 		);
 		details = [
-			row(_('Last start error'), line.last_start_error),
-			row(_('PCS profile'), line.pcs_profile_valid ? line.pcs_profile : _('Not configured')),
-			row(_('Receiver activation count'), counters.rx_start_count),
-			row(_('PCS synchronization losses'), counters.sync_losses),
-			row(_('PCS recovery attempts'), counters.recoveries),
-			row(_('Full PMA reinitializations'), counters.full_reinitializations),
-			row(_('Discovery Gates received'), counters.discovery_gates),
-			row(_('Register Request commands submitted'), counters.register_requests),
-			row(_('Register messages received'), counters.register_messages),
-			row(_('Register ACKs transmitted'), counters.register_acks),
-			row(_('Register NACKs'), counters.register_nacks),
-			row(_('MPCP timeouts'), counters.mpcp_timeouts),
-			row(_('MAC error conditions'), counters.mac_errors)
+			entry(_('Last start error'), line.last_start_error),
+			entry(_('PCS profile'), line.pcs_profile_valid ? line.pcs_profile : _('Not configured')),
+			entry(_('Receiver activation count'), counters.rx_start_count),
+			entry(_('PCS synchronization losses'), counters.sync_losses),
+			entry(_('PCS recovery attempts'), counters.recoveries),
+			entry(_('Full PMA reinitializations'), counters.full_reinitializations),
+			entry(_('Discovery Gates received'), counters.discovery_gates),
+			entry(_('Register Request commands submitted'), counters.register_requests),
+			entry(_('Register messages received'), counters.register_messages),
+			entry(_('Register ACKs transmitted'), counters.register_acks),
+			entry(_('Register NACKs'), counters.register_nacks),
+			entry(_('MPCP timeouts'), counters.mpcp_timeouts),
+			entry(_('MAC error conditions'), counters.mac_errors)
 		];
 	} else {
 		main.push(
-			row(_('PHY ready'), displayBoolean(line.phy_ready)),
-			row(mode.shown === 'gpon' ? _('GTC state') : _('XGTC state'),
+			entry(_('PHY ready'), displayBoolean(line.phy_ready)),
+			entry(mode.shown === 'gpon' ? _('GTC state') : _('XGTC state'),
 				displaySync(line.xgtc_sync)),
-			row(_('ONU state'), displayOnuState(registration.onu_state)),
-			row(_('ONU-ID'), registration.onu_id_valid === true ? registration.onu_id : _('Not assigned')),
-			row(_('Kernel data path configured'), displayBoolean(datapath.data_path_configured)),
-			row(_('Service ready'), displayBoolean(datapath.service_ready)),
-			row(_('Upstream burst transmitter ready'), displayBoolean(registration.upstream_tx_armed))
+			entry(_('ONU state'), displayOnuState(registration.onu_state)),
+			entry(_('ONU-ID'), registration.onu_id_valid === true ? registration.onu_id : _('Not assigned')),
+			entry(_('Kernel data path configured'), displayBoolean(datapath.data_path_configured)),
+			entry(_('Service ready'), displayBoolean(datapath.service_ready)),
+			entry(_('Upstream burst transmitter ready'), displayBoolean(registration.upstream_tx_armed))
 		);
 		details = [
-			row(_('Last start error'), line.last_start_error),
-			row(_('Receiver activation count'), counters.rx_start_count),
-			row(_('Line synchronization losses'), counters.sync_losses),
-			row(_('Receiver recovery attempts'), counters.recoveries),
-			row(_('Full PMA reinitializations'), counters.full_reinitializations),
-			row(_('Downstream transport frames'), counters.xgtc_rx),
-			row(_('Downstream PLOAMd received'), counters.ploamd_rx),
-			row(_('Downstream GEM frames'), counters.xgem_rx),
-			row(_('Upstream bursts transmitted'), counters.upstream_bursts_tx),
-			row(_('Upstream PLOAMu transmitted'), counters.ploamu_tx),
-			row(_('Upstream GEM frames'), counters.xgem_tx)
+			entry(_('Last start error'), line.last_start_error),
+			entry(_('Receiver activation count'), counters.rx_start_count),
+			entry(_('Line synchronization losses'), counters.sync_losses),
+			entry(_('Receiver recovery attempts'), counters.recoveries),
+			entry(_('Full PMA reinitializations'), counters.full_reinitializations),
+			entry(_('Downstream transport frames'), counters.xgtc_rx),
+			entry(_('Downstream PLOAMd received'), counters.ploamd_rx),
+			entry(_('Downstream GEM frames'), counters.xgem_rx),
+			entry(_('Upstream bursts transmitted'), counters.upstream_bursts_tx),
+			entry(_('Upstream PLOAMu transmitted'), counters.ploamu_tx),
+			entry(_('Upstream GEM frames'), counters.xgem_tx)
 		];
 	}
 	details.push(
-		row(_('Calibration state'), ({
+		entry(_('Calibration state'), ({
 			ready: _('Loaded'), missing: _('Missing'), invalid: _('Invalid format'),
 			'not-required': _('Not required'), unknown: _('Unknown')
 		})[frontend.calibration] || _('Unknown')),
-		row(_('Frontend TX gate enabled'), frontend.error ?
+		entry(_('Frontend TX gate enabled'), frontend.error ?
 			_('Read failed') : displayBoolean(frontend.tx_gate_enabled))
 	);
 
-	return { mode: mode.shown, nodes: [
+	return { mode: mode.shown, sections: [
 		statusTable(title, main),
-		detailsTable(isEponMode(mode.shown) ? _('EPON line counters and diagnostics') :
-			_('ITU-T PON counters and diagnostics'), details, item.section['.name'])
+		statusTable(isEponMode(mode.shown) ?
+			_('EPON line counters and diagnostics') :
+			_('ITU-T PON counters and diagnostics'), details)
 	] };
 }
 
@@ -398,81 +396,83 @@ function renderOmci(item) {
 	var title = _('OMCI: %s (%s)').format(item.section['.name'], item.section.device || '-');
 
 	if (item.error)
-		return statusTable(title, [ row(_('Error'), item.error) ]);
+		return statusTable(title, [ entry(_('Error'), item.error) ]);
 	return statusTable(title, [
-		row(_('OMCI channel online'), displayBoolean(values.channel_available)),
-		row(_('LOID configured locally'), displayBoolean(values.loid_configured)),
-		row(_('LOID authentication'), displayAuthentication(values.authentication_meaning)),
-		row(_('OLT vendor ID'), values.olt_vendor_id),
-		row(_('OLT equipment ID'), values.olt_equipment_id),
-		row(_('OLT version'), values.olt_version),
-		row(_('Data path state'), displayBackendState(values.backend_state)),
-		row(_('Active Alloc-ID'), values.active_alloc_id),
-		row(_('Active GEM-ID'), values.active_gem_id),
-		row(_('OMCI VLAN IDs'), displayOmciVlanIds(values)),
-		row(_('Multicast downstream VLAN IDs'), displayMulticastVlanIds(values)),
-		row(_('IGMP upstream tag action'), displayIgmpTagControl(values)),
-		row(_('IGMP upstream VLAN IDs'), displayIgmpUpstreamVlanIds(values)),
-		row(_('OLT broadcast keys'), displayBroadcastKeys(values)),
-		row(_('Received OMCI messages'), values.rx_messages),
-		row(_('OMCI parse errors'), values.parse_errors)
+		entry(_('OMCI channel online'), displayBoolean(values.channel_available)),
+		entry(_('LOID configured locally'), displayBoolean(values.loid_configured)),
+		entry(_('LOID authentication'), displayAuthentication(values.authentication_meaning)),
+		entry(_('OLT vendor ID'), values.olt_vendor_id),
+		entry(_('OLT equipment ID'), values.olt_equipment_id),
+		entry(_('OLT version'), values.olt_version),
+		entry(_('Data path state'), displayBackendState(values.backend_state)),
+		entry(_('Active Alloc-ID'), values.active_alloc_id),
+		entry(_('Active GEM-ID'), values.active_gem_id),
+		entry(_('OMCI VLAN IDs'), displayOmciVlanIds(values)),
+		entry(_('Multicast downstream VLAN IDs'), displayMulticastVlanIds(values)),
+		entry(_('IGMP upstream tag action'), displayIgmpTagControl(values)),
+		entry(_('IGMP upstream VLAN IDs'), displayIgmpUpstreamVlanIds(values)),
+		entry(_('OLT broadcast keys'), displayBroadcastKeys(values)),
+		entry(_('Received OMCI messages'), values.rx_messages),
+		entry(_('OMCI parse errors'), values.parse_errors)
 	]);
 }
 
 function renderOam(item) {
 	var values = item.values;
 	var title = _('EPON OAM: %s (%s)').format(item.section['.name'], item.section.device || '-');
-	var rows;
+	var entries;
 
 	if (item.error)
-		return statusTable(title, [ row(_('Error'), item.error) ]);
-	rows = [
-		row(_('LLID OAM channel online'), displayBoolean(values.channel_available)),
-		row(_('IEEE OAM discovery completed'),
+		return statusTable(title, [ entry(_('Error'), item.error) ]);
+	entries = [
+		entry(_('LLID OAM channel online'), displayBoolean(values.channel_available)),
+		entry(_('IEEE OAM discovery completed'),
 			displayBoolean(values.ieee_discovery_completed)),
-		row(_('Configured OAM profile'), values.operator === 'ctc' ?
+		entry(_('Configured OAM profile'), values.operator === 'ctc' ?
 			_('IEEE 802.3ah + CTC') : _('IEEE 802.3ah'))
 	];
 	if (values.operator === 'ctc') {
-		rows.push(
-			row(_('CTC discovery'), displayCtcDiscovery(values.ctc_discovery_state)),
-			row(_('CTC version'), values.ctc_version == null ?
+		entries.push(
+			entry(_('CTC discovery'), displayCtcDiscovery(values.ctc_discovery_state)),
+			entry(_('CTC version'), values.ctc_version == null ?
 				_('Not negotiated') : '0x' + Number(values.ctc_version).toString(16)),
-			row(_('LOID configured locally'), displayBoolean(values.loid_configured)),
-			row(_('LOID authentication'), displayAuthentication(values.authentication_status)),
-			row(_('CTC VLAN mode'), displayVlanMode(values.vlan_mode)),
-			row(_('CTC VLAN IDs'), displayVlanIds(values))
+			entry(_('LOID configured locally'), displayBoolean(values.loid_configured)),
+			entry(_('LOID authentication'), displayAuthentication(values.authentication_status)),
+			entry(_('CTC VLAN mode'), displayVlanMode(values.vlan_mode)),
+			entry(_('CTC VLAN IDs'), displayVlanIds(values))
 		);
 	}
-	rows.push(
-		row(_('Received OAM messages'), values.rx_messages),
-		row(_('OAM parse errors'), values.parse_errors)
+	entries.push(
+		entry(_('Received OAM messages'), values.rx_messages),
+		entry(_('OAM parse errors'), values.parse_errors)
 	);
-	return statusTable(title, rows);
+	return statusTable(title, entries);
 }
 
 function renderStatus(data) {
-	var nodes = [];
+	var sections = [];
 	var activeModes = {};
 
 	data.lines.forEach(function(item) {
 		var rendered = renderLine(item);
 
 		activeModes[item.section['.name']] = rendered.mode;
-		rendered.nodes.forEach(function(node) { nodes.push(node); });
+		rendered.sections.forEach(function(section) {
+			sections.push(section);
+		});
 	});
 	data.omci.forEach(function(item) {
 		if (!isEponMode(activeModes[item.section.line || '']))
-			nodes.push(renderOmci(item));
+			sections.push(renderOmci(item));
 	});
 	data.oam.forEach(function(item) {
 		if (isEponMode(activeModes[item.section.line || '']))
-			nodes.push(renderOam(item));
+			sections.push(renderOam(item));
 	});
 
-	if (nodes.length === 0)
-		nodes.push(E('p', {}, _('No PON instances are configured.')));
-	return nodes;
+	if (sections.length === 0)
+		return [ E('p', {}, _('No PON instances are configured.')) ];
+	return sections;
 }
 
 return view.extend({
@@ -481,25 +481,17 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var container = E('div', { 'id': 'pon-status' }, renderStatus(data));
-		var root = E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, _('PON status')), container
-		]);
+		var root = E('div', { 'class': 'cbi-map' });
 
+		function refresh(status) {
+			dom.content(root, [
+				E('h2', {}, _('PON status'))
+			].concat(renderStatus(status)));
+		}
+
+		refresh(data);
 		poll.add(function() {
-			return loadStatus().then(function(status) {
-				var opened = Object.create(null);
-
-				/* Polling rebuilds the tables, so keep expanded counters open. */
-				container.querySelectorAll('details[data-pon-details]').forEach(function(node) {
-					if (node.open)
-						opened[node.getAttribute('data-pon-details')] = true;
-				});
-				dom.content(container, renderStatus(status));
-				container.querySelectorAll('details[data-pon-details]').forEach(function(node) {
-					node.open = opened[node.getAttribute('data-pon-details')] === true;
-				});
-			});
+			return loadStatus().then(refresh);
 		}, 3);
 		return root;
 	},
