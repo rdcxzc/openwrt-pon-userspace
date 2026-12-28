@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+
+use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::Aes128;
+use cmac::{Cmac, Mac};
+use md5::{Digest, Md5};
 
 use super::config::{fixed_width, fixed_width_right, OamConfig};
 use crate::wire::{Reader, Writer};
 
 const INFO_TYPE_ORGANIZATION_SPECIFIC: u8 = 0xfe;
+const HUAWEI_OUI: [u8; 3] = [0xbc, 0x61, 0x4e];
+const HUAWEI_BRANCH: u8 = 0xe7;
 
 const OPCODE_GET_REQUEST: u8 = 0x01;
 const OPCODE_GET_RESPONSE: u8 = 0x02;
@@ -19,6 +28,9 @@ const AUTH_SUCCESS: u8 = 0x03;
 const AUTH_FAILURE: u8 = 0x04;
 const AUTH_TYPE_LOID_PASSWORD: u8 = 0x01;
 const AUTH_TYPE_NAK: u8 = 0x02;
+const HUAWEI_AUTH_RESPONSE_FRAME_LEN: usize = 88;
+const OAM_FRAME_HEADER_LEN: usize = 18;
+const ORGANIZATION_HEADER_LEN: usize = 4;
 
 const OBJECT_BRANCH_V1: u8 = 0x36;
 const OBJECT_BRANCH_V2: u8 = 0x37;
@@ -107,6 +119,9 @@ pub struct CtcSession {
     unsupported_requests: u64,
     vlan: BTreeMap<u32, VlanConfiguration>,
     vlan_last: Option<u32>,
+    huawei_olt_random: Option<[u8; 48]>,
+    huawei_onu_random: Option<[u8; 48]>,
+    huawei_auth_result: Option<[u8; 16]>,
 }
 
 impl CtcSession {
@@ -121,10 +136,12 @@ impl CtcSession {
             unsupported_requests: 0,
             vlan: BTreeMap::new(),
             vlan_last: None,
+            huawei_olt_random: None,
+            huawei_onu_random: None,
+            huawei_auth_result: None,
         }
     }
 
-    /// CTC discovery uses an organization-specific Information TLV whose length includes its header.
     pub fn handle_information_tlv(
         &mut self,
         tlv: &[u8],
@@ -138,8 +155,7 @@ impl CtcSession {
             return Err("CTC information TLV has an invalid length");
         }
 
-        let has_version_list = length > 7;
-        if has_version_list {
+        if length > 7 {
             self.state = DiscoveryState::Offered;
             self.selected_version = None;
             let mut response = Writer::with_capacity(7 + config.ctc_versions.len() * 4);
@@ -206,7 +222,18 @@ impl CtcSession {
         if payload.len() < 4 {
             return Err("CTC organization PDU is truncated");
         }
-        if payload[..3] != config.ctc_oui {
+        let huawei_oui = payload[..3] == HUAWEI_OUI && config.huawei_compat;
+        if huawei_oui && payload.len() >= 6 && payload[4] == HUAWEI_BRANCH && payload[5] == 0 {
+            return self.handle_huawei_pdu(&payload[3..], config, source_mac);
+        }
+        if huawei_oui
+            && payload[3] == OPCODE_SET_REQUEST
+            && payload.len() >= 6
+            && matches!(payload[4], OBJECT_BRANCH_V1 | OBJECT_BRANCH_V2)
+        {
+            return self.handle_huawei_object_set(&payload[4..]);
+        }
+        if !huawei_oui && payload[..3] != config.ctc_oui {
             if !config.huawei_compat || payload[..3] != [0x00, 0x0f, 0x3e] {
                 return Err("CTC organization PDU has an unexpected OUI");
             }
@@ -236,6 +263,11 @@ impl CtcSession {
         if self.state != DiscoveryState::Operational {
             return Err("CTC organization PDU arrived before version negotiation");
         }
+        let response_oui = if huawei_oui {
+            HUAWEI_OUI
+        } else {
+            config.ctc_oui
+        };
 
         match payload[3] {
             OPCODE_AUTHENTICATION => self.handle_authentication(&payload[4..], config),
@@ -244,7 +276,7 @@ impl CtcSession {
                 let outcome = self.handle_get(&payload[4..], config, source_mac)?;
                 Ok(OrgOutcome {
                     response: Some(with_org_header(
-                        config.ctc_oui,
+                        response_oui,
                         OPCODE_GET_RESPONSE,
                         outcome.response,
                     )),
@@ -256,7 +288,7 @@ impl CtcSession {
                 let outcome = self.handle_set(&payload[4..], config)?;
                 Ok(OrgOutcome {
                     response: Some(with_org_header(
-                        config.ctc_oui,
+                        response_oui,
                         OPCODE_SET_RESPONSE,
                         outcome.response,
                     )),
@@ -271,6 +303,242 @@ impl CtcSession {
                 })
             }
         }
+    }
+
+    fn handle_huawei_object_set(&mut self, data: &[u8]) -> Result<OrgOutcome, &'static str> {
+        let object = parse_object(data)?;
+        let e7_offset = object.encoded_len;
+        if data.len() < e7_offset + 4
+            || data[e7_offset] != HUAWEI_BRANCH
+            || data[e7_offset + 1] != 0
+        {
+            return Err("Huawei E7 SET has an invalid object payload");
+        }
+
+        let sub = data[e7_offset + 2];
+        let mut response = Writer::new();
+        encode_object(&mut response, object);
+        response.bytes(&[HUAWEI_BRANCH, 0, sub, SET_OK]);
+        self.set_requests += 1;
+
+        Ok(OrgOutcome {
+            response: Some(with_org_header(
+                HUAWEI_OUI,
+                OPCODE_SET_RESPONSE,
+                response.into_vec(),
+            )),
+            events: vec![format!(
+                "Huawei E7 SET object=0x{:02x}:0x{:04x}:0x{:08x} sub=0x{sub:02x} result=0x{SET_OK:02x}",
+                object.branch, object.leaf, object.index
+            )],
+        })
+    }
+
+    fn handle_huawei_pdu(
+        &mut self,
+        data: &[u8],
+        config: &OamConfig,
+        source_mac: [u8; 6],
+    ) -> Result<OrgOutcome, &'static str> {
+        if data.len() < 4 || data[1] != 0xe7 || data[2] != 0x00 {
+            self.unsupported_requests += 1;
+            return Ok(OrgOutcome {
+                response: None,
+                events: vec![format!(
+                    "Huawei E7 PDU malformed or unsupported raw={}",
+                    hex_bytes(data)
+                )],
+            });
+        }
+
+        let opcode = data[0];
+        let sub = data[3];
+        let mut body = Writer::new();
+
+        match (opcode, sub) {
+            (OPCODE_GET_REQUEST, 0x01) => {
+                const CAP_01: [u8; 100] = [
+                    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+                    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x01, 0x01, 0x01, 0x00, 0x01, 0x01,
+                    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x00,
+                    0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+                    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00,
+                    0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+                    0x01, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+                ];
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x01, 0x64]);
+                body.bytes(&CAP_01);
+            }
+            (OPCODE_GET_REQUEST, 0x02) => {
+                let mut ver = [0u8; 68];
+                let ver_str = b"V5R021C00S050";
+                ver[..ver_str.len()].copy_from_slice(ver_str);
+
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x02, ver.len() as u8]);
+                body.bytes(&ver);
+                body.bytes(&[0x03, 0xe8, 0x05, 0xee]);
+            }
+            (OPCODE_GET_REQUEST, 0x09) => {
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x09, 0x02, 0x01, 0x00]);
+            }
+            (OPCODE_SET_REQUEST, 0x51) => {
+                body.u8(OPCODE_SET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x51, NO_RESOURCE]);
+            }
+            (OPCODE_SET_REQUEST, 0x40) => {
+                if data.len() < 54 || data[4] != 49 || data[5] != 1 {
+                    body.u8(OPCODE_SET_RESPONSE);
+                    body.bytes(&[0xe7, 0x00, 0x40, BAD_PARAMETERS]);
+                } else {
+                    let mut challenge = [0u8; 48];
+                    challenge.copy_from_slice(&data[6..54]);
+                    self.huawei_olt_random = Some(challenge);
+                    self.huawei_onu_random = None;
+                    self.huawei_auth_result = None;
+                    body.u8(OPCODE_SET_RESPONSE);
+                    body.bytes(&[0xe7, 0x00, 0x40, SET_OK]);
+                }
+            }
+            (OPCODE_SET_REQUEST, sub_leaf) => {
+                body.u8(OPCODE_SET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, sub_leaf, SET_OK]);
+            }
+            (OPCODE_GET_REQUEST, 0x11) => {
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x11, 0x01, 0x01]);
+            }
+            (OPCODE_GET_REQUEST, 0x13) => {
+                let mut version = [0u8; 25];
+                version[..7].copy_from_slice(b"1.3.0.0");
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x13, version.len() as u8]);
+                body.bytes(&version);
+            }
+            (OPCODE_GET_REQUEST, 0x14) => {
+                const BOARD_INFO: [u8; 37] = [
+                    0x03, 0x03, 0x63, 0x1e, 0x06, b'H', b'W', b'-', b'B', b'O', b'B', b'-', b'0',
+                    b'0', b'1', b'9', 0x20, 0x20, 0x20, 0x20, 0x20, 0x3a, 0x12, 0x00, 0x0c, 0x00,
+                    0x00, 0xaf, 0xc8, 0x8c, 0x1b, 0x8d, 0xab, 0x75, 0xcf, 0xff, 0xff,
+                ];
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x14, BOARD_INFO.len() as u8]);
+                body.bytes(&BOARD_INFO);
+            }
+            (OPCODE_GET_REQUEST, 0x41) => {
+                let onu_random = self.huawei_onu_random(config, source_mac)?;
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x41, onu_random.len() as u8]);
+                body.bytes(&onu_random);
+            }
+            (OPCODE_GET_REQUEST, 0x42) => {
+                let result = self.huawei_auth_result(config, source_mac)?;
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x42, result.len() as u8]);
+                body.bytes(&result);
+            }
+            (OPCODE_GET_REQUEST, 0x44) => {
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x44, 0x01, 0x03]);
+            }
+            (OPCODE_GET_REQUEST, 0x4d) => {
+                let mut val_4d = [0u8; 24];
+                val_4d[..6].copy_from_slice(b"COMMON");
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x4d, val_4d.len() as u8]);
+                body.bytes(&val_4d);
+            }
+            (OPCODE_GET_REQUEST, 0x50) => {
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x50, 0x04, 0x14, 0x1e, 0x00, 0x01]);
+            }
+            (OPCODE_GET_REQUEST, 0x54) => {
+                const VAL_54: [u8; 34] = [
+                    0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00,
+                    0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x01, 0x00,
+                ];
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0x54, VAL_54.len() as u8]);
+                body.bytes(&VAL_54);
+            }
+            (OPCODE_GET_REQUEST, 0xa1) => {
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0xa1, 0x04, 0x00, 0x00, 0x00, 0x00]);
+            }
+            (OPCODE_GET_REQUEST, 0xb8) => {
+                let product = concat!(
+                    "OptiXstar HN8145X6 Asymmetric 10G EPON Terminal ",
+                    "(PRX/PRODUCT ID:2150084996QUMA000749)"
+                )
+                .as_bytes();
+                body.u8(OPCODE_GET_RESPONSE);
+                body.bytes(&[0xe7, 0x00, 0xb8, (product.len() + 1) as u8, 0x01]);
+                body.bytes(&product);
+            }
+            _ => {
+                self.unsupported_requests += 1;
+                return Ok(OrgOutcome {
+                    response: None,
+                    events: vec![format!(
+                        "Huawei E7 unhandled op=0x{opcode:02x} sub=0x{sub:02x} raw={}",
+                        hex_bytes(data)
+                    )],
+                });
+            }
+        }
+
+        let raw = body.into_vec();
+        let rsp_opcode = raw[0];
+        let rsp_data = raw[1..].to_vec();
+
+        Ok(OrgOutcome {
+            response: Some(with_org_header(HUAWEI_OUI, rsp_opcode, rsp_data)),
+            events: vec![format!(
+                "Huawei E7 handled op=0x{opcode:02x} sub=0x{sub:02x} rsp_op=0x{rsp_opcode:02x}"
+            )],
+        })
+    }
+
+    fn huawei_onu_random(
+        &mut self,
+        config: &OamConfig,
+        source_mac: [u8; 6],
+    ) -> Result<[u8; 48], &'static str> {
+        if let Some(onu_random) = self.huawei_onu_random {
+            return Ok(onu_random);
+        }
+
+        let olt_random = self
+            .huawei_olt_random
+            .ok_or("Huawei authentication challenge is missing")?;
+        let mut randomness = [0u8; 33];
+        File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut randomness))
+            .map_err(|_| "cannot read Huawei authentication randomness")?;
+        let (table, result) =
+            huawei_authentication_tables(&olt_random, &randomness, config, source_mac)?;
+
+        self.huawei_onu_random = Some(table);
+        self.huawei_auth_result = Some(result);
+        Ok(table)
+    }
+
+    fn huawei_auth_result(
+        &mut self,
+        config: &OamConfig,
+        source_mac: [u8; 6],
+    ) -> Result<[u8; 16], &'static str> {
+        if let Some(result) = self.huawei_auth_result {
+            return Ok(result);
+        }
+        self.huawei_onu_random(config, source_mac)?;
+        Ok(self
+            .huawei_auth_result
+            .expect("Huawei ONU random calculation stores the authentication result"))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -325,24 +593,35 @@ impl CtcSession {
 
                 let mut response = Writer::new();
                 response.u8(AUTH_RESPONSE);
-                if auth_type == AUTH_TYPE_LOID_PASSWORD {
+                let rsp_mode = if auth_type == AUTH_TYPE_LOID_PASSWORD {
                     response.be16(0x0025);
                     response.u8(AUTH_TYPE_LOID_PASSWORD);
-                    // CTC stores the LOID right-aligned in a 24-byte field.
                     response.bytes(&fixed_width_right(&config.loid, 24));
                     response.bytes(&fixed_width(&config.loid_password, 12));
+                    // The working HN8145X6 LOID response is an 88-byte OAM
+                    // frame. The OLT accepts it and follows with Auth Success.
+                    response.resize(
+                        HUAWEI_AUTH_RESPONSE_FRAME_LEN
+                            - OAM_FRAME_HEADER_LEN
+                            - ORGANIZATION_HEADER_LEN,
+                        0,
+                    );
+                    "loid_password"
                 } else {
                     response.be16(2);
                     response.u8(AUTH_TYPE_NAK);
                     response.u8(AUTH_TYPE_LOID_PASSWORD);
-                }
+                    "nak"
+                };
                 Ok(OrgOutcome {
                     response: Some(with_org_header(
                         config.ctc_oui,
                         OPCODE_AUTHENTICATION,
                         response.into_vec(),
                     )),
-                    events: vec![format!("CTC authentication request type={auth_type}")],
+                    events: vec![format!(
+                        "CTC authentication request code=0x{code:02x} len=0x{length:04x} type={auth_type} rsp={rsp_mode}"
+                    )],
                 })
             }
             AUTH_SUCCESS => {
@@ -350,7 +629,9 @@ impl CtcSession {
                 self.authentication_failure = None;
                 Ok(OrgOutcome {
                     response: None,
-                    events: vec!["CTC authentication accepted".to_owned()],
+                    events: vec![format!(
+                        "CTC authentication accepted code=0x{code:02x} len=0x{length:04x}"
+                    )],
                 })
             }
             AUTH_FAILURE => {
@@ -359,10 +640,10 @@ impl CtcSession {
                 Ok(OrgOutcome {
                     response: None,
                     events: vec![format!(
-                        "CTC authentication rejected reason={}",
+                        "CTC authentication rejected code=0x{code:02x} len=0x{length:04x} reason={}",
                         self.authentication_failure
                             .map(|value| format!("0x{value:02x}"))
-                            .unwrap_or_else(|| "missing".to_owned())
+                            .unwrap_or_else(|| "missing".to_owned()),
                     )],
                 })
             }
@@ -506,12 +787,19 @@ impl CtcSession {
         config: &OamConfig,
         source_mac: [u8; 6],
     ) -> Result<Vec<u8>, u8> {
+        if branch == STANDARD_ATTRIBUTE && matches!(leaf, 0x0139 | 0x013a) {
+            return Ok(vec![0x00, 0x00, 0x00, 0x02]);
+        }
+
         if branch != EXTENDED_ATTRIBUTE {
             return Err(BAD_PARAMETERS);
         }
 
         match leaf {
             LEAF_ONU_SN if object.is_none() => {
+                if let Some(payload) = &config.ctc_sn_payload {
+                    return Ok(payload.clone());
+                }
                 if let Some(block) = config.identity_block.as_ref() {
                     return Ok(block.to_vec());
                 }
@@ -532,15 +820,26 @@ impl CtcSession {
                 Ok(value)
             }
             LEAF_FIRMWARE_VERSION if object.is_none() => {
-                if config.huawei_compat {
+                if let Some(payload) = &config.ctc_fw_payload {
+                    Ok(payload.clone())
+                } else if config.huawei_compat || config.firmware_version.is_empty() {
                     Ok(vec![0x00, 0x01])
                 } else {
                     Ok(config.firmware_version.iter().copied().take(127).collect())
                 }
             }
-            LEAF_CHIPSET_ID if object.is_none() => Ok(config.chipset_id.to_vec()),
-            LEAF_ONU_AUTH_INFO if object.is_none() && config.huawei_compat => {
-                Ok(config.auth_info.to_vec())
+            LEAF_CHIPSET_ID if object.is_none() => Ok(config
+                .ctc_chipset_payload
+                .unwrap_or(config.chipset_id)
+                .to_vec()),
+            LEAF_ONU_AUTH_INFO if object.is_none() => {
+                if let Some(payload) = &config.ctc_auth_info {
+                    Ok(payload.clone())
+                } else if config.huawei_compat {
+                    Ok(config.auth_info.to_vec())
+                } else {
+                    Err(NO_RESOURCE)
+                }
             }
             LEAF_ONU_CAPABILITIES_1 if object.is_none() => {
                 let mut value = vec![0; 26];
@@ -556,15 +855,35 @@ impl CtcSession {
                 Ok(value)
             }
             LEAF_ONU_CAPABILITIES_2 if object.is_none() => {
-                // HGU profile with one LLID, one PON port, and one GE UNI class.
-                let mut value = Vec::with_capacity(15);
-                value.extend_from_slice(&1u32.to_be_bytes());
-                value.extend_from_slice(&[0, 0, 1, 0, 1]);
-                value.extend_from_slice(&0u32.to_be_bytes());
-                value.extend_from_slice(&(config.ge_ports as u16).to_be_bytes());
-                Ok(value)
+                if let Some(payload) = &config.ctc_cap2_payload {
+                    Ok(payload.clone())
+                } else if config.huawei_compat {
+                    Ok(vec![
+                        0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+                        0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x01, 0x00,
+                    ])
+                } else {
+                    // HGU profile with one LLID, one PON port, and one GE UNI class.
+                    let mut value = Vec::with_capacity(15);
+                    value.extend_from_slice(&1u32.to_be_bytes());
+                    value.extend_from_slice(&[0, 0, 1, 0, 1]);
+                    value.extend_from_slice(&0u32.to_be_bytes());
+                    value.extend_from_slice(&(config.ge_ports as u16).to_be_bytes());
+                    Ok(value)
+                }
             }
-            LEAF_ONU_CAPABILITIES_3 if object.is_none() => Ok(vec![0, 0, 1]),
+            LEAF_ONU_CAPABILITIES_3 if object.is_none() => {
+                if config.huawei_compat {
+                    Ok(vec![0x01, 0x02, 0x01])
+                } else {
+                    Ok(vec![0, 0, 1])
+                }
+            }
+            0x0046 if object.is_none() => Ok(vec![
+                0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+                0x00, 0x10, 0x00, 0x00, 0x00, 0x11,
+            ]),
             LEAF_VLAN => {
                 let object = object.ok_or(BAD_PARAMETERS)?;
                 if object.leaf != OBJECT_LEAF_PORT {
@@ -573,11 +892,7 @@ impl CtcSession {
                 // The HGU reports transparent mode and publishes received Set rules for netifd.
                 Ok(vec![0])
             }
-            _ => Err(if leaf == LEAF_ONU_AUTH_INFO {
-                NO_RESOURCE
-            } else {
-                BAD_PARAMETERS
-            }),
+            _ => Err(BAD_PARAMETERS),
         }
     }
 
@@ -589,42 +904,148 @@ impl CtcSession {
         value: &[u8],
         config: &OamConfig,
     ) -> u8 {
-        if branch != EXTENDED_ATTRIBUTE {
-            self.unsupported_requests += 1;
-            return BAD_PARAMETERS;
-        }
-        let object = match object {
-            Some(object) if object.leaf == OBJECT_LEAF_PORT => object,
-            _ => {
-                self.unsupported_requests += 1;
-                return BAD_PARAMETERS;
+        if branch == EXTENDED_ATTRIBUTE && leaf == LEAF_VLAN {
+            let object = match object {
+                Some(object) if object.leaf == OBJECT_LEAF_PORT => object,
+                _ => {
+                    self.unsupported_requests += 1;
+                    return BAD_PARAMETERS;
+                }
+            };
+            let mode = match value.first().copied() {
+                Some(mode @ 0..=4) => mode,
+                _ => return BAD_PARAMETERS,
+            };
+            // The HGU data path preserves OLT-provisioned tags for Linux VLAN and netifd policy.
+            if !self.vlan.contains_key(&object.index) && self.vlan.len() >= MAX_VLAN_OBJECTS {
+                return NO_RESOURCE;
             }
-        };
-        if config.huawei_compat && LEGACY_PROFILE_LEAVES.contains(&leaf) {
+            self.vlan.insert(
+                object.index,
+                VlanConfiguration {
+                    object_index: object.index,
+                    mode,
+                    raw: value.to_vec(),
+                },
+            );
+            self.vlan_last = Some(object.index);
             return SET_OK;
         }
-        if leaf != LEAF_VLAN {
-            self.unsupported_requests += 1;
-            return BAD_PARAMETERS;
+
+        if config.huawei_compat {
+            if branch == EXTENDED_ATTRIBUTE && LEGACY_PROFILE_LEAVES.contains(&leaf) {
+                return SET_OK;
+            }
+            if matches!(
+                (branch, leaf),
+                (
+                    EXTENDED_ATTRIBUTE,
+                    0x0014 | 0x0017 | 0x0042 | 0x0043 | 0x0045 | 0x0081 | 0x00a4 | 0x00b1,
+                ) | (EXTENDED_ACTION, 0x0048)
+                    | (STANDARD_ATTRIBUTE, 0x013a)
+                    | (HUAWEI_BRANCH, _)
+            ) {
+                return SET_OK;
+            }
         }
-        let mode = match value.first().copied() {
-            Some(mode @ 0..=4) => mode,
-            _ => return BAD_PARAMETERS,
-        };
-        // The HGU data path preserves OLT-provisioned tags for Linux VLAN and netifd policy.
-        if !self.vlan.contains_key(&object.index) && self.vlan.len() >= MAX_VLAN_OBJECTS {
-            return NO_RESOURCE;
-        }
-        self.vlan.insert(
-            object.index,
-            VlanConfiguration {
-                object_index: object.index,
-                mode,
-                raw: value.to_vec(),
-            },
-        );
-        self.vlan_last = Some(object.index);
-        SET_OK
+
+        self.unsupported_requests += 1;
+        BAD_PARAMETERS
+    }
+}
+
+fn huawei_authentication_tables(
+    olt_random: &[u8; 48],
+    randomness: &[u8; 33],
+    config: &OamConfig,
+    source_mac: [u8; 6],
+) -> Result<([u8; 48], [u8; 16]), &'static str> {
+    let down_key = huawei_ecb_key(2, source_mac);
+    let mut first_block = [0u8; 16];
+    first_block.copy_from_slice(&olt_random[..16]);
+    aes_ecb_block(&down_key, &mut first_block, true);
+
+    let source = first_block[14];
+    let huawei_olt = first_block[4..6] == [0x00, 0x83]
+        && first_block[6..8] == [0x00, 0x00]
+        && first_block[10..14] == *b"HWTC";
+    let psk_source = if huawei_olt && matches!(source, 1..=3) {
+        source
+    } else {
+        3
+    };
+
+    let mut table = [0u8; 48];
+    table[..2].copy_from_slice(&first_block[..2]);
+    table[2] = 0x21;
+    table[3] = 0x0b;
+    table[4] = 1;
+    table[9] = 5;
+    table[10] = if huawei_olt && matches!(source, 1..=3) {
+        0
+    } else {
+        3
+    };
+    table[11..15].copy_from_slice(b"HWTC");
+    table[15..].copy_from_slice(randomness);
+
+    let up_key = huawei_ecb_key(1, source_mac);
+    for block in table.chunks_exact_mut(16) {
+        aes_ecb_block(&up_key, block.try_into().expect("AES block width"), false);
+    }
+
+    let psk = huawei_psk(psk_source, config, source_mac);
+    let mut hmac =
+        <Cmac<Aes128> as Mac>::new_from_slice(&psk).expect("AES-CMAC accepts a 16-byte key");
+    hmac.update(&[1]);
+    hmac.update(olt_random);
+    hmac.update(&table);
+    hmac.update(&[0u8; 8]);
+    Ok((table, hmac.finalize().into_bytes().into()))
+}
+
+fn huawei_ecb_key(source: u8, source_mac: [u8; 6]) -> [u8; 16] {
+    let suffix = if source == 2 {
+        [0x88, 0x77]
+    } else {
+        [0x55, 0x66]
+    };
+    let mut material = Vec::with_capacity(24);
+    material.extend_from_slice(b"HWOLT");
+    for byte in source_mac {
+        material.extend_from_slice(format!("{byte:02X}").as_bytes());
+    }
+    material.extend_from_slice(b"HWONT");
+    material.extend_from_slice(&suffix);
+
+    let digest = Md5::digest(&material);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn huawei_psk(source: u8, config: &OamConfig, source_mac: [u8; 6]) -> [u8; 16] {
+    let value = match source {
+        1 => &source_mac[..],
+        2 if !config.loid.is_empty() => config.loid.as_slice(),
+        2 if !config.loid_password.is_empty() => config.loid_password.as_slice(),
+        3 if !config.loid_password.is_empty() => config.loid_password.as_slice(),
+        3 if !config.loid.is_empty() => config.loid.as_slice(),
+        _ => &source_mac[..],
+    };
+    let mut key = [0x55u8; 16];
+    let copied = value.len().min(key.len());
+    key[16 - copied..].copy_from_slice(&value[value.len() - copied..]);
+    key
+}
+
+fn aes_ecb_block(key: &[u8; 16], block: &mut [u8; 16], decrypt: bool) {
+    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let block = GenericArray::from_mut_slice(block);
+    if decrypt {
+        cipher.decrypt_block(block);
+    } else {
+        cipher.encrypt_block(block);
     }
 }
 
@@ -697,10 +1118,6 @@ fn format_variable_event(
     result: u8,
     value: Option<&[u8]>,
 ) -> String {
-    /*
-     * Branch, leaf, and object instance select the CTC node handler. The bounded
-     * event ring retains Set payloads for node implementation and payload decoding.
-     */
     let object = object
         .map(|object| {
             format!(
@@ -751,6 +1168,210 @@ fn vlan_ids(configuration: &VlanConfiguration) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Synthetic identity for tests only. Never put production credentials here.
+    const TEST_LOID: &[u8] = b"TESTLOID";
+    const TEST_LOID_PASSWORD: &[u8] = b"TESTPASS";
+    const TEST_SOURCE_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+    #[test]
+    fn ctc_discovery_replies_with_the_olt_organization_oui() {
+        let mut config = OamConfig::default();
+        config.ctc_oui = [0x11, 0x11, 0x11];
+        config.ctc_versions = vec![0x21, 0x30];
+        let mut session = CtcSession::new();
+
+        let offer = [
+            INFO_TYPE_ORGANIZATION_SPECIFIC,
+            0x1b,
+            0x11,
+            0x11,
+            0x11,
+            0x01,
+            0x30,
+            0x11,
+            0x11,
+            0x11,
+            0x30,
+            0x11,
+            0x11,
+            0x11,
+            0x21,
+            0x11,
+            0x11,
+            0x11,
+            0x20,
+            0x11,
+            0x11,
+            0x11,
+            0x13,
+            0x11,
+            0x11,
+            0x11,
+            0x01,
+        ];
+        let response = session
+            .handle_information_tlv(&offer, &config)
+            .unwrap()
+            .expect("CTC offer response");
+        assert_eq!(
+            response,
+            [
+                INFO_TYPE_ORGANIZATION_SPECIFIC,
+                0x0f,
+                0x11,
+                0x11,
+                0x11,
+                0x01,
+                0x00,
+                0x11,
+                0x11,
+                0x11,
+                0x21,
+                0x11,
+                0x11,
+                0x11,
+                0x30,
+            ]
+        );
+
+        let selection = [
+            INFO_TYPE_ORGANIZATION_SPECIFIC,
+            0x07,
+            0x11,
+            0x11,
+            0x11,
+            0x01,
+            0x21,
+        ];
+        session.handle_information_tlv(&selection, &config).unwrap();
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.discovery_state, "operational");
+        assert_eq!(snapshot.selected_version, Some(0x21));
+    }
+
+    #[test]
+    fn authentication_response_matches_reference_wire_length() {
+        let mut config = OamConfig::default();
+        config.loid = TEST_LOID.to_vec();
+        config.loid_password = TEST_LOID_PASSWORD.to_vec();
+        let mut session = CtcSession::new();
+
+        let outcome = session
+            .handle_authentication(
+                &[AUTH_REQUEST, 0x00, 0x01, AUTH_TYPE_LOID_PASSWORD],
+                &config,
+            )
+            .expect("valid authentication request");
+        let response = outcome.response.expect("LOID response");
+
+        assert_eq!(
+            response.len() + OAM_FRAME_HEADER_LEN,
+            HUAWEI_AUTH_RESPONSE_FRAME_LEN
+        );
+        assert_eq!(
+            &response[..8],
+            &[0x11, 0x11, 0x11, 0x05, 0x02, 0x00, 0x25, 0x01]
+        );
+        assert!(response[8..32].ends_with(TEST_LOID));
+        assert_eq!(&response[32..40], TEST_LOID_PASSWORD);
+        assert!(response[40..44].iter().all(|byte| *byte == 0));
+        assert!(response[44..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn captured_identity_payloads_override_generic_defaults() {
+        let mut config = OamConfig::default();
+        config.ctc_fw_payload = Some(b"TEST".to_vec());
+        config.ctc_chipset_payload = Some([1, 2, 3, 4, 5, 6, 7, 8]);
+        let session = CtcSession::new();
+
+        assert_eq!(
+            session
+                .get_value(
+                    EXTENDED_ATTRIBUTE,
+                    LEAF_FIRMWARE_VERSION,
+                    None,
+                    &config,
+                    [0; 6],
+                )
+                .unwrap(),
+            b"TEST"
+        );
+        assert_eq!(
+            session
+                .get_value(EXTENDED_ATTRIBUTE, LEAF_CHIPSET_ID, None, &config, [0; 6],)
+                .unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn captured_huawei_queries_return_hn8145x6_values() {
+        let mut session = CtcSession::new();
+        let config = OamConfig::default();
+        let outcome = session
+            .handle_huawei_pdu(
+                &[OPCODE_GET_REQUEST, 0xe7, 0x00, 0x50],
+                &config,
+                TEST_SOURCE_MAC,
+            )
+            .unwrap();
+        let response = outcome.response.expect("Huawei 0x50 response");
+        assert_eq!(
+            &response[4..],
+            &[0xe7, 0x00, 0x50, 0x04, 0x14, 0x1e, 0x00, 0x01]
+        );
+
+        let outcome = session
+            .handle_huawei_pdu(
+                &[OPCODE_GET_REQUEST, 0xe7, 0x00, 0xb8],
+                &config,
+                TEST_SOURCE_MAC,
+            )
+            .unwrap();
+        let response = outcome.response.expect("Huawei 0xb8 response");
+        assert_eq!(&response[4..8], &[0xe7, 0x00, 0xb8, 86]);
+        assert_eq!(response[7], 86);
+        assert_eq!(response[8], 0x01);
+        assert!(response[9..].starts_with(b"OptiXstar HN8145X6 Asymmetric 10G EPON Terminal"));
+        assert_eq!(response.last(), Some(&b')'));
+    }
+
+    #[test]
+    fn huawei_authentication_matches_synthetic_reference_exchange() {
+        let mut config = OamConfig::default();
+        config.loid = TEST_LOID.to_vec();
+        config.loid_password = TEST_LOID_PASSWORD.to_vec();
+        let source_mac = TEST_SOURCE_MAC;
+        let mut olt_random = [0u8; 48];
+        let mut randomness = [0u8; 33];
+        for (index, byte) in olt_random.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        for (index, byte) in randomness.iter_mut().enumerate() {
+            *byte = 0x80 + index as u8;
+        }
+        let (onu_random, result) =
+            huawei_authentication_tables(&olt_random, &randomness, &config, source_mac).unwrap();
+
+        assert_eq!(
+            onu_random,
+            [
+                0x56, 0xd5, 0x6f, 0x48, 0x7c, 0x48, 0x18, 0x76, 0x66, 0xc1, 0x3d, 0x3f, 0x58, 0x80,
+                0x69, 0xa3, 0xa5, 0xec, 0x02, 0xf5, 0x48, 0xfe, 0x9e, 0x00, 0x20, 0x6a, 0x29, 0xeb,
+                0xd9, 0x04, 0xcb, 0xea, 0x68, 0x45, 0x1d, 0x66, 0x70, 0x5f, 0x95, 0xf7, 0xca, 0xda,
+                0x38, 0xde, 0x57, 0xe3, 0x39, 0x72,
+            ]
+        );
+        assert_eq!(
+            result,
+            [
+                0x72, 0x28, 0x2d, 0xc8, 0x15, 0xec, 0xb9, 0xc2, 0x58, 0x8a, 0x89, 0x46, 0xc4, 0xdb,
+                0xbf, 0xb4,
+            ]
+        );
+    }
 
     #[test]
     fn vlan_set_records_object_leaf_result_and_value() {
@@ -913,5 +1534,42 @@ mod tests {
         assert_eq!(&value[16..22], b"627.A\x00");
         assert_eq!(&value[25..38], b"V3R016C10S135");
         assert_eq!(&value[40..54], b"TEST_REGION_01");
+    }
+
+    #[test]
+    fn huawei_object_set_acknowledges_captured_control_requests() {
+        let mut session = CtcSession::new();
+        session.state = DiscoveryState::Operational;
+        let mut config = OamConfig::default();
+        config.huawei_compat = true;
+        let source_mac = TEST_SOURCE_MAC;
+        let requests = [
+            (
+                vec![
+                    0xbc, 0x61, 0x4e, 0x03, 0x36, 0x00, 0x01, 0x01, 0x01, 0xe7, 0x00, 0x06, 0x02,
+                ],
+                vec![
+                    0xbc, 0x61, 0x4e, 0x04, 0x36, 0x00, 0x01, 0x01, 0x01, 0xe7, 0x00, 0x06, 0x80,
+                ],
+            ),
+            (
+                vec![
+                    0xbc, 0x61, 0x4e, 0x03, 0x36, 0x00, 0x01, 0x01, 0x04, 0xe7, 0x00, 0x48, 0x01,
+                    0x01,
+                ],
+                vec![
+                    0xbc, 0x61, 0x4e, 0x04, 0x36, 0x00, 0x01, 0x01, 0x04, 0xe7, 0x00, 0x48, 0x80,
+                ],
+            ),
+        ];
+
+        for (request, expected_response) in requests {
+            let outcome = session
+                .handle_organization_pdu(&request, &config, source_mac)
+                .expect("valid Huawei object SET");
+            assert_eq!(outcome.response, Some(expected_response));
+        }
+        assert_eq!(session.set_requests, 2);
+        assert_eq!(session.unsupported_requests, 0);
     }
 }

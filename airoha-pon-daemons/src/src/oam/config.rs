@@ -33,6 +33,11 @@ pub struct OamConfig {
     /// replies to private organization OUIs.
     pub huawei_compat: bool,
     pub active_serial_number: Option<[u8; 8]>,
+    pub ctc_sn_payload: Option<Vec<u8>>,
+    pub ctc_auth_info: Option<Vec<u8>>,
+    pub ctc_cap2_payload: Option<Vec<u8>>,
+    pub ctc_fw_payload: Option<Vec<u8>>,
+    pub ctc_chipset_payload: Option<[u8; 8]>,
 }
 
 impl Default for OamConfig {
@@ -57,6 +62,11 @@ impl Default for OamConfig {
             force_service_ready: false,
             huawei_compat: false,
             active_serial_number: None,
+            ctc_sn_payload: None,
+            ctc_auth_info: None,
+            ctc_cap2_payload: None,
+            ctc_fw_payload: None,
+            ctc_chipset_payload: None,
         }
     }
 }
@@ -129,6 +139,27 @@ impl OamConfig {
         {
             config.huawei_compat = matches!(value, "1" | "true" | "yes" | "on");
         }
+        for (name, destination) in [
+            ("ctc_sn_payload", &mut config.ctc_sn_payload),
+            ("ctc_auth_info", &mut config.ctc_auth_info),
+            ("ctc_cap2_payload", &mut config.ctc_cap2_payload),
+            ("ctc_fw_ver", &mut config.ctc_fw_payload),
+        ] {
+            if let Some(value) = section
+                .option(name)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                *destination = Some(parse_hex_bytes(value.as_bytes(), name)?);
+            }
+        }
+        if let Some(value) = section
+            .option("ctc_ext_03")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            config.ctc_chipset_payload = Some(parse_hex_array(value.as_bytes(), "ctc_ext_03")?);
+        }
 
         config.validate()?;
         Ok(config)
@@ -192,6 +223,43 @@ fn string_value(value: &[u8], key: &str) -> io::Result<String> {
 
 fn parse_oui(value: &[u8]) -> io::Result<[u8; 3]> {
     parse_hex_array(value, "ctc_oui")
+}
+
+fn parse_hex_bytes(value: &[u8], key: &str) -> io::Result<Vec<u8>> {
+    let text = string_value(value, key)?;
+    let cleaned: String = text
+        .split_whitespace()
+        .map(|part| {
+            part.strip_prefix("0x")
+                .or_else(|| part.strip_prefix("0X"))
+                .unwrap_or(part)
+        })
+        .collect();
+
+    if cleaned.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{key} is empty"),
+        ));
+    }
+    if cleaned.len() % 2 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{key} must contain an even number of hexadecimal digits"),
+        ));
+    }
+
+    let mut output = Vec::with_capacity(cleaned.len() / 2);
+    for index in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[index..index + 2], 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{key} contains a non-hex digit"),
+            )
+        })?;
+        output.push(byte);
+    }
+    Ok(output)
 }
 
 fn parse_hex_array<const N: usize>(value: &[u8], key: &str) -> io::Result<[u8; N]> {
@@ -271,6 +339,21 @@ mod tests {
         assert_eq!(oam.chipset_id, [0x00, 0x00, 0x75, 0x81, 0, 0, 0, 0]);
         assert_eq!(oam.auth_info, [0; 10]);
         assert!(oam.identity_block.is_none());
+    }
+
+    #[test]
+    fn captured_ctc_identity_payloads_are_loaded() {
+        let config = PonConfig::parse(
+            "config oam 'line0_oam'\n\
+             \toption line 'line0'\n\
+             \toption ctc_fw_ver '54455354'\n\
+             \toption ctc_ext_03 '0102030405060708'\n",
+        )
+        .unwrap();
+        let oam = OamConfig::from_section(config.linked_section("oam", "line0").unwrap()).unwrap();
+
+        assert_eq!(oam.ctc_fw_payload.as_deref(), Some(&b"TEST"[..]));
+        assert_eq!(oam.ctc_chipset_payload, Some([1, 2, 3, 4, 5, 6, 7, 8]));
     }
 
     #[test]
