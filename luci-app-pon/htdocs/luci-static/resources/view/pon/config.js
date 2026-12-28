@@ -50,6 +50,46 @@ function validateChipsetId(sectionId, value) {
 	return _('Use 16 hexadecimal digits.');
 }
 
+function validateHexBytes(sectionId, value) {
+	if (value == null || value === '')
+		return true;
+
+	var cleaned = String(value).trim().split(/\s+/).map(function(part) {
+		return part.replace(/^0[xX]/, '');
+	}).join('');
+
+	if (!cleaned.length || cleaned.length % 2 || !/^[0-9a-fA-F]+$/.test(cleaned))
+		return _('Use an even number of hexadecimal digits.');
+
+	return true;
+}
+
+function validateHexArray(bytes) {
+	return function(sectionId, value) {
+		if (value == null || value === '')
+			return true;
+
+		var cleaned = String(value).trim().replace(/^0[xX]/, '');
+		if (cleaned.length == bytes * 2 && /^[0-9a-fA-F]+$/.test(cleaned))
+			return true;
+
+		return _('Use %d hexadecimal digits.').format(bytes * 2);
+	};
+}
+
+function validateCtcVersions(sectionId, value) {
+	if (value == null || value === '')
+		return true;
+
+	var fields = String(value).trim().split(/[\s,]+/);
+	for (var i = 0; i < fields.length; i++) {
+		if (!/^(0[xX])?[0-9a-fA-F]{1,2}$/.test(fields[i]))
+			return _('Use space-separated hexadecimal versions.');
+	}
+
+	return true;
+}
+
 function isEponMode(mode) {
 	return (mode || '').indexOf('epon-') === 0;
 }
@@ -235,6 +275,8 @@ return view.extend({
 		s.tab('authentication', _('Authentication'));
 		s.tab('identity', _('ONU identity'));
 
+		s.tab('compatibility', _('Compatibility'));
+
 		o = s.taboption('authentication', form.DummyValue, 'line', _('EPON configuration'));
 		o.default = '-';
 
@@ -288,6 +330,57 @@ return view.extend({
 		o = s.taboption('identity', form.Value, 'ge_ports', _('Ethernet port count'));
 		o.default = '1';
 		o.datatype = 'range(1,64)';
+
+		o = s.taboption('compatibility', form.Flag, 'huawei_compat', _('Huawei CTC compatibility'));
+		o.default = '0';
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.description = _('Enable Huawei OLT compatibility quirks and Huawei E7 authentication (required for HN8145X6).');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_oui', _('CTC organization OUI'));
+		o.placeholder = '111111';
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateHexArray(3);
+		o.description = _('Three-byte organization OUI advertised by the OLT Information TLV, as 6 hexadecimal digits.');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_versions', _('CTC versions'));
+		o.placeholder = '21 30';
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateCtcVersions;
+		o.description = _('Space-separated hexadecimal CTC version bytes offered during discovery.');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_fw_ver', _('CTC firmware payload (c7/0002)'));
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateHexBytes;
+		o.description = _('Optional raw hexadecimal payload; overrides the firmware version response.');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_ext_03', _('CTC chipset payload (c7/0003)'));
+		o.placeholder = '0000758100000000';
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateHexArray(8);
+		o.description = _('Optional 8-byte chipset ID override as 16 hexadecimal digits.');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_sn_payload', _('CTC ONU identity payload (c7/0001)'));
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateHexBytes;
+		o.description = _('Optional raw hexadecimal ONU identity block; overrides the serial number response.');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_auth_info', _('CTC authentication info payload (c7/0005)'));
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateHexBytes;
+		o.description = _('Optional raw hexadecimal authentication information response.');
+
+		o = s.taboption('compatibility', form.Value, 'ctc_cap2_payload', _('CTC capability 2 payload (c7/0007)'));
+		o.rmempty = true;
+		o.depends('operator', 'ctc');
+		o.validate = validateHexBytes;
+		o.description = _('Optional raw hexadecimal capability 2 response.');
 
 		return m.render().then(L.bind(function(map) {
 			if (!storages.length)

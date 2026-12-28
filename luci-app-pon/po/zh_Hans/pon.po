@@ -947,3 +947,60 @@ msgstr "光模块"
 
 msgid "ALCL HGU port layout"
 msgstr "ALCL HGU 端口布局"
+
+msgid "Huawei CTC compatibility"
+msgstr "华为 CTC 兼容模式"
+
+msgid "Enable Huawei OLT compatibility quirks and Huawei E7 authentication (required for HN8145X6)."
+msgstr "启用华为 OLT 兼容处理及华为 E7 认证（HN8145X6 需要开启）。"
+
+msgid "CTC organization OUI"
+msgstr "CTC 组织 OUI"
+
+msgid "Three-byte organization OUI advertised by the OLT Information TLV, as 6 hexadecimal digits."
+msgstr "OLT 在 Information TLV 中通告的 3 字节组织 OUI，使用 6 位十六进制表示。"
+
+msgid "CTC versions"
+msgstr "CTC 版本"
+
+msgid "Space-separated hexadecimal CTC version bytes offered during discovery."
+msgstr "发现阶段提供的 CTC 版本字节，以空格分隔的十六进制表示。"
+
+msgid "CTC firmware payload (c7/0002)"
+msgstr "CTC 固件版本载荷 (c7/0002)"
+
+msgid "Optional raw hexadecimal payload; overrides the firmware version response."
+msgstr "可选的原始十六进制载荷，用于覆盖固件版本应答。"
+
+msgid "CTC chipset payload (c7/0003)"
+msgstr "CTC 芯片 ID 载荷 (c7/0003)"
+
+msgid "Optional 8-byte chipset ID override as 16 hexadecimal digits."
+msgstr "可选的 8 字节芯片 ID 覆盖值，使用 16 位十六进制表示。"
+
+msgid "CTC ONU identity payload (c7/0001)"
+msgstr "CTC ONU 身份载荷 (c7/0001)"
+
+msgid "Optional raw hexadecimal ONU identity block; overrides the serial number response."
+msgstr "可选的原始十六进制 ONU 身份块，用于覆盖序列号应答。"
+
+msgid "CTC authentication info payload (c7/0005)"
+msgstr "CTC 认证信息载荷 (c7/0005)"
+
+msgid "Optional raw hexadecimal authentication information response."
+msgstr "可选的原始十六进制认证信息应答。"
+
+msgid "CTC capability 2 payload (c7/0007)"
+msgstr "CTC 能力 2 载荷 (c7/0007)"
+
+msgid "Optional raw hexadecimal capability 2 response."
+msgstr "可选的原始十六进制能力 2 应答。"
+
+msgid "Use an even number of hexadecimal digits."
+msgstr "请输入偶数位十六进制数字。"
+
+msgid "Use %d hexadecimal digits."
+msgstr "请输入 %d 位十六进制数字。"
+
+msgid "Use space-separated hexadecimal versions."
+msgstr "请输入以空格分隔的十六进制版本号。"
